@@ -3,73 +3,98 @@
   나만의 자동매매 전략 모듈 (my_strategy.py)
 =============================================================
 
-[Claude에게 보내는 안내]
-이 파일은 자동매매 봇의 전략 모듈입니다.
-사용자가 요구하는 매매 로직을 generate_signal() 함수 내부에 구현해 주세요.
-반환값의 포맷(signals 리스트)은 절대 바꾸면 안 됩니다.
-
-[For Claude - Instructions]
-This file is the strategy module of an automated trading bot.
-Implement the user's trading logic inside the generate_signal() function.
-The return format (list of signal dicts) must NOT be changed.
+전략: 외국인 매매 비중 높고 개인 매매 비중 낮은 종목 매수
+- KIS API 투자자별 매매동향을 조회하여
+  외국인 순매수량이 양수이고 개인 순매수량이 음수인 종목을 매수합니다.
 
 =============================================================
   이 파일만 수정하세요! core/ 폴더는 건드리지 마세요.
 =============================================================
 """
 
+from core.logger import log
 
-def generate_signal(market_data: dict, account_data: dict) -> list[dict]:
-    """매매 시그널을 생성합니다.
 
-    이 함수는 main.py가 주기적으로 호출합니다.
-    market_data와 account_data를 분석하여 매수/매도 시그널을 반환하세요.
+# ------------------------------------------------------------------ #
+#  투자자 매매동향 파싱 헬퍼
+# ------------------------------------------------------------------ #
 
-    Args:
-        market_data: 관심 종목의 현재가 정보.
-            예시:
-            {
-                "005930": {"현재가": 71000, "전일대비": -500, "등락률": -0.70},
-                "000660": {"현재가": 123000, "전일대비": 1000, "등락률": 0.82},
-            }
-
-        account_data: 내 계좌 잔고 정보.
-            예시:
-            {
-                "보유종목": [
-                    {"종목코드": "005930", "종목명": "삼성전자", "수량": 10, "평균단가": 70000},
-                ],
-                "예수금": 1000000,
-            }
+def _parse_investor_trend(kis, ticker: str) -> dict:
+    """kis 클라이언트를 통해 투자자별 매매동향을 조회합니다.
 
     Returns:
-        시그널 리스트. 매매할 게 없으면 빈 리스트 [] 를 반환하세요.
-        각 시그널은 아래 형식을 따라야 합니다:
+        {
+            "개인_순매수": int,   # 개인 순매수 수량 (음수면 순매도)
+            "외국인_순매수": int,  # 외국인 순매수 수량
+            "기관_순매수": int,    # 기관 순매수 수량
+        }
+    """
+    default = {"개인_순매수": 0, "외국인_순매수": 0, "기관_순매수": 0}
+    try:
+        data = kis.get_investor_trend(ticker)
+        items = data.get("output", [])
+        if not items:
+            return default
+        today = items[0]
+        return {
+            "개인_순매수": int(today.get("prsn_ntby_qty", 0)),
+            "외국인_순매수": int(today.get("frgn_ntby_qty", 0)),
+            "기관_순매수": int(today.get("orgn_ntby_qty", 0)),
+        }
+    except Exception as e:
+        log.warning(f"{ticker} 투자자 매매동향 조회 실패: {e}")
+        return default
 
-        [
-            {
-                "ticker": "005930",     # 종목코드 (문자열, 6자리)
-                "action": "BUY",        # "BUY" 또는 "SELL"
-                "qty": 1,               # 주문 수량 (정수)
-                "price": 0,             # 지정가 (0이면 시장가)
-            },
-        ]
+
+# ------------------------------------------------------------------ #
+#  전략 메인
+# ------------------------------------------------------------------ #
+
+def generate_signal(market_data: dict, account_data: dict, kis=None) -> list[dict]:
+    """외국인 순매수 & 개인 순매도 종목을 매수합니다.
+
+    매수 조건:
+      1. 외국인 순매수량 > 0 (외국인이 사고 있음)
+      2. 개인 순매수량 < 0 (개인이 팔고 있음)
+      3. 이미 보유 중인 종목이 아님
+      4. 예수금이 매수 금액 이상
     """
     signals = []
 
-    # ------------------------------------------------------------------
-    # 여기에 본인의 매매 조건을 작성하세요!
-    # 아래는 예시입니다. 삼성전자가 70000원 이하면 1주 매수.
-    # ------------------------------------------------------------------
+    if kis is None:
+        log.warning("kis 클라이언트가 전달되지 않아 투자자 동향 조회 불가")
+        return signals
 
-    samsung = market_data.get("005930")
-    if samsung and samsung["현재가"] <= 70000:
-        signals.append({
-            "ticker": "005930",
-            "action": "BUY",
-            "qty": 1,
-            "price": 0,  # 시장가
-        })
+    # 보유 종목 코드 목록
+    보유종목코드 = {종목["종목코드"] for 종목 in account_data.get("보유종목", [])}
+    예수금 = account_data.get("예수금", 0)
+
+    for ticker, price_info in market_data.items():
+        현재가 = price_info.get("현재가", 0)
+        if 현재가 <= 0:
+            continue
+
+        # 이미 보유 중이면 스킵
+        if ticker in 보유종목코드:
+            continue
+
+        # 투자자별 매매동향 조회 (core의 토큰을 그대로 사용)
+        trend = _parse_investor_trend(kis, ticker)
+
+        외국인 = trend["외국인_순매수"]
+        개인 = trend["개인_순매수"]
+
+        # 조건: 외국인 순매수 & 개인 순매도
+        if 외국인 > 0 and 개인 < 0:
+            # 1주 매수 가능한지 확인
+            if 예수금 >= 현재가:
+                signals.append({
+                    "ticker": ticker,
+                    "action": "BUY",
+                    "qty": 1,
+                    "price": 0,  # 시장가
+                })
+                예수금 -= 현재가  # 다음 종목 매수를 위해 차감
 
     return signals
 
@@ -80,4 +105,7 @@ def generate_signal(market_data: dict, account_data: dict) -> list[dict]:
 WATCHLIST = [
     "005930",  # 삼성전자
     "000660",  # SK하이닉스
+    "035420",  # NAVER
+    "005380",  # 현대차
+    "051910",  # LG화학
 ]
